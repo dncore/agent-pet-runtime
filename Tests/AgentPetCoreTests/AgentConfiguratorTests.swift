@@ -40,6 +40,17 @@ private final class ConfigSandbox {
             (entry["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String }
         }
     }
+
+    func timeout(for event: String, commandContaining needle: String = "agentpet-hook") -> Int? {
+        let hooks = object()["hooks"] as? [String: Any]
+        let entries = hooks?[event] as? [[String: Any]] ?? []
+        for inner in entries.flatMap({ $0["hooks"] as? [[String: Any]] ?? [] }) {
+            if let command = inner["command"] as? String, command.contains(needle) {
+                return inner["timeout"] as? Int
+            }
+        }
+        return nil
+    }
 }
 
 private let shim = "/opt/agentpet/agentpet-hook"
@@ -354,6 +365,98 @@ struct IntegrationHealthTests {
             entriesPresent: true, failure: "permission denied"
         )
         #expect(health == .failed("permission denied"))
+    }
+}
+
+@Suite("Codex hook timeouts")
+struct CodexHookTimeoutTests {
+
+    private func codexConfigurator(
+        in sandbox: ConfigSandbox,
+        events: [String] = AgentIntegrationRegistry.codexHookEvents
+    ) -> JSONHookConfigurator {
+        JSONHookConfigurator(
+            agentID: "codex",
+            configURL: sandbox.settings,
+            events: events,
+            transaction: sandbox.transaction,
+            timeoutOverrides: AgentIntegrationRegistry.codexTimeoutOverrides
+        )
+    }
+
+    @Test("closing hooks carry Codex's three-second cap while the rest keep five")
+    func closingHooksUseTheCap() throws {
+        let sandbox = try ConfigSandbox(existing: "{}")
+        _ = try codexConfigurator(in: sandbox).configure(shimPath: shim, replacing: nil, now: now)
+
+        #expect(sandbox.timeout(for: "SessionEnd") == 3)
+        #expect(sandbox.timeout(for: "Interrupt") == 3)
+        #expect(sandbox.timeout(for: "Stop") == 5)
+        #expect(sandbox.timeout(for: "SessionStart") == 5)
+    }
+
+    @Test("the registered Codex profile applies the overrides")
+    func registeredProfileAppliesOverrides() throws {
+        let transaction = ConfigTransaction(
+            backupDirectory: URL(fileURLWithPath: "/tmp/agentpet-codex-timeout-registry-test")
+        )
+        let profile = try #require(
+            AgentIntegrationRegistry.profile(for: "codex", transaction: transaction)
+        )
+        let configurator = try #require(profile.configurator as? JSONHookConfigurator)
+        #expect(configurator.timeoutSeconds(for: "SessionEnd") == 3)
+        #expect(configurator.timeoutSeconds(for: "Interrupt") == 3)
+        #expect(configurator.timeoutSeconds(for: "Stop") == 5)
+    }
+
+    @Test("configure repairs an older five-second timeout in place without duplicating")
+    func configureRepairsOldTimeout() throws {
+        let sandbox = try ConfigSandbox(existing: """
+        {"hooks":{
+          "SessionEnd":[{"matcher":"*","hooks":[{"type":"command","command":"\(shim) --agent codex --event SessionEnd","timeout":5}]}],
+          "Stop":[{"matcher":"*","hooks":[{"type":"command","command":"\(shim) --agent codex --event Stop","timeout":5}]}]
+        }}
+        """)
+        let configurator = codexConfigurator(in: sandbox, events: ["SessionEnd", "Stop"])
+
+        let first = try configurator.configure(shimPath: shim, replacing: nil, now: now)
+        #expect(first.didChange)
+        #expect(sandbox.commands(for: "SessionEnd").count == 1)
+        #expect(sandbox.timeout(for: "SessionEnd") == 3)
+        #expect(sandbox.timeout(for: "Stop") == 5)
+
+        let second = try configurator.configure(shimPath: shim, replacing: first.record, now: now)
+        #expect(!second.didChange)
+    }
+
+    @Test("launch migration lowers an old timeout but leaves user hooks untouched")
+    func migrationLowersOldTimeout() throws {
+        let sandbox = try ConfigSandbox(existing: """
+        {"hooks":{
+          "Interrupt":[
+            {"matcher":"*","hooks":[{"type":"command","command":"\(shim) --agent codex --event Interrupt","timeout":5}]},
+            {"matcher":"*","hooks":[{"type":"command","command":"/user/own.sh","timeout":9}]}
+          ]
+        }}
+        """)
+        let configurator = codexConfigurator(in: sandbox, events: ["Interrupt"])
+        let record = IntegrationRecord(
+            agentID: "codex",
+            status: .configured,
+            configuredAt: now,
+            shimPath: shim,
+            entries: [WrittenEntry(
+                file: sandbox.settings.path,
+                event: "Interrupt",
+                command: "\(shim) --agent codex --event Interrupt"
+            )]
+        )
+
+        let outcome = try #require(try configurator.removeObsoleteEntries(record, now: now))
+        #expect(outcome.didChange)
+        #expect(sandbox.timeout(for: "Interrupt") == 3)
+        #expect(sandbox.timeout(for: "Interrupt", commandContaining: "/user/own.sh") == 9)
+        #expect(try configurator.removeObsoleteEntries(outcome.record, now: now) == nil)
     }
 }
 

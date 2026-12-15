@@ -79,6 +79,13 @@ public struct JSONHookConfigurator: AgentConfigurator {
     /// Hook events to install.
     public let events: [String]
     public let timeoutSeconds: Int
+    /// Per-event overrides for `timeoutSeconds`.
+    ///
+    /// Some agents cap individual events below the generic timeout. Codex
+    /// clamps its closing hooks (`SessionEnd`, `Interrupt`) at three seconds
+    /// and prints a warning on every fire when configured higher, so those
+    /// events need their own value rather than the shared default.
+    public let timeoutOverrides: [String: Int]
     private let transaction: ConfigTransaction
 
     public init(
@@ -86,13 +93,20 @@ public struct JSONHookConfigurator: AgentConfigurator {
         configURL: URL,
         events: [String],
         transaction: ConfigTransaction,
-        timeoutSeconds: Int = 5
+        timeoutSeconds: Int = 5,
+        timeoutOverrides: [String: Int] = [:]
     ) {
         self.agentID = agentID
         self.configURL = configURL
         self.events = events
         self.transaction = transaction
         self.timeoutSeconds = timeoutSeconds
+        self.timeoutOverrides = timeoutOverrides
+    }
+
+    /// The timeout to write for one event.
+    public func timeoutSeconds(for event: String) -> Int {
+        timeoutOverrides[event] ?? timeoutSeconds
     }
 
     public func configurationTargets() -> [URL] { [configURL] }
@@ -136,6 +150,59 @@ public struct JSONHookConfigurator: AgentConfigurator {
         }
     }
 
+    // MARK: - Migration
+
+    /// Lowers timeouts on recorded hooks that an earlier version wrote above
+    /// this configurator's per-event cap.
+    ///
+    /// Only commands named in the record are touched, and only when their
+    /// timeout is above the configured value — a smaller value may be a
+    /// deliberate user choice. Other hooks and unrelated settings stay as-is.
+    public func removeObsoleteEntries(
+        _ record: IntegrationRecord,
+        now: Date
+    ) throws -> ConfigurationOutcome? {
+        guard !timeoutOverrides.isEmpty else { return nil }
+
+        let ours = Set(record.entries.map(\.command))
+        let outcome = try transaction.perform(on: configURL) { object in
+            guard var hooks = object["hooks"] as? [String: Any] else { return }
+
+            for (event, value) in hooks {
+                guard let desired = timeoutOverrides[event],
+                      var entries = value as? [[String: Any]] else { continue }
+                for entryIndex in entries.indices {
+                    guard var inner = entries[entryIndex]["hooks"] as? [[String: Any]]
+                    else { continue }
+                    var changed = false
+                    for hookIndex in inner.indices {
+                        guard let command = inner[hookIndex]["command"] as? String,
+                              ours.contains(command),
+                              let current = inner[hookIndex]["timeout"] as? Int,
+                              current > desired
+                        else { continue }
+                        inner[hookIndex]["timeout"] = desired
+                        changed = true
+                    }
+                    if changed { entries[entryIndex]["hooks"] = inner }
+                }
+                hooks[event] = entries
+            }
+
+            object["hooks"] = hooks
+        }
+
+        guard outcome.didChange else { return nil }
+
+        var updated = record
+        updated.lastValidatedAt = now
+        return ConfigurationOutcome(
+            record: updated,
+            changedFiles: [configURL.path],
+            backupURLs: outcome.backupURL.map { [$0.path] } ?? []
+        )
+    }
+
     // MARK: - Configure
 
     public func configure(
@@ -175,17 +242,36 @@ public struct JSONHookConfigurator: AgentConfigurator {
                 }
 
                 let command = Self.command(shimPath: shimPath, agentID: agentID, event: event)
+                let desiredTimeout = timeoutSeconds(for: event)
                 let alreadyThere = hookEntries.contains { entry in
                     (entry["hooks"] as? [[String: Any]] ?? [])
                         .contains { $0["command"] as? String == command }
                 }
-                if !alreadyThere {
+                if alreadyThere {
+                    // Keep the entry we wrote at the current timeout. Older
+                    // installs wrote the shared default everywhere, and
+                    // rewriting this one in place repairs it on Configure
+                    // instead of leaving a clamped timeout behind.
+                    for entryIndex in hookEntries.indices {
+                        guard var inner = hookEntries[entryIndex]["hooks"] as? [[String: Any]]
+                        else { continue }
+                        var changed = false
+                        for hookIndex in inner.indices
+                        where inner[hookIndex]["command"] as? String == command {
+                            if inner[hookIndex]["timeout"] as? Int != desiredTimeout {
+                                inner[hookIndex]["timeout"] = desiredTimeout
+                                changed = true
+                            }
+                        }
+                        if changed { hookEntries[entryIndex]["hooks"] = inner }
+                    }
+                } else {
                     hookEntries.append([
                         "matcher": "*",
                         "hooks": [[
                             "type": "command",
                             "command": command,
-                            "timeout": timeoutSeconds,
+                            "timeout": desiredTimeout,
                         ]],
                     ])
                 }

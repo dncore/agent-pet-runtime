@@ -353,4 +353,73 @@ struct IntegrationServiceTests {
         // And the second launch of the same app finds nothing to do.
         #expect(service.removeObsoleteEntries(transaction: transaction, profiles: [profile]).isEmpty)
     }
+
+    /// The same launch path for Codex: an older install wrote the shared
+    /// five-second timeout on `SessionEnd`, which Codex clamps with a warning
+    /// on every fire. Launch lowers it to the cap without touching other hooks.
+    @Test("a launch lowers a closing hook timeout above Codex's three-second cap")
+    func launchRepairsCodexTimeout() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("agentpet-codex-timeout-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hooks = root.appendingPathComponent(".codex/hooks.json")
+        try FileManager.default.createDirectory(
+            at: hooks.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let shim = "/opt/agentpet/agentpet-hook"
+        let ours = "\(shim) --agent codex --event SessionEnd"
+        try Data("""
+        {"hooks":{"SessionEnd":[
+          {"matcher":"*","hooks":[{"type":"command","command":"\(ours)","timeout":5}]},
+          {"matcher":"*","hooks":[{"type":"command","command":"/user/own.sh","timeout":9}]}
+        ]}}
+        """.utf8).write(to: hooks)
+
+        let transaction = ConfigTransaction(backupDirectory: root.appendingPathComponent("backups"))
+        let store = IntegrationStore(directory: root.appendingPathComponent("integrations"))
+        let configurator = JSONHookConfigurator(
+            agentID: "codex",
+            configURL: hooks,
+            events: ["SessionEnd"],
+            transaction: transaction,
+            timeoutOverrides: AgentIntegrationRegistry.codexTimeoutOverrides
+        )
+        try store.save(IntegrationRecord(
+            agentID: "codex",
+            status: .configured,
+            configuredAt: Date(timeIntervalSince1970: 1_700_000_000),
+            shimPath: shim,
+            entries: [WrittenEntry(file: hooks.path, event: "SessionEnd", command: ours)]
+        ))
+
+        let service = AgentIntegrationService(
+            store: store,
+            detector: AgentDetector(specifications: [], readVersions: false)
+        )
+        let profile = AgentIntegrationProfile(
+            agentID: "codex",
+            displayName: "Codex",
+            detection: .init(agentID: "codex", displayName: "Codex",
+                             executableNames: ["codex"], configFiles: [hooks]),
+            configurator: configurator,
+            capabilities: [.detect, .configure, .uninstall, .liveEvents]
+        )
+
+        let notes = service.removeObsoleteEntries(transaction: transaction, profiles: [profile])
+        #expect(notes == ["Codex: updated outdated hook settings."])
+
+        let object = (try? JSONSerialization.jsonObject(with: Data(contentsOf: hooks)))
+            as? [String: Any]
+        let entries = (object?["hooks"] as? [String: Any])?["SessionEnd"] as? [[String: Any]]
+        let inner = entries?.compactMap { $0["hooks"] as? [[String: Any]] }.flatMap { $0 }
+        let timeouts = Dictionary(uniqueKeysWithValues: (inner ?? []).compactMap { hook -> (String, Int)? in
+            guard let command = hook["command"] as? String,
+                  let timeout = hook["timeout"] as? Int else { return nil }
+            return (command, timeout)
+        })
+        #expect(timeouts[ours] == 3)
+        #expect(timeouts["/user/own.sh"] == 9)
+        #expect(service.removeObsoleteEntries(transaction: transaction, profiles: [profile]).isEmpty)
+    }
 }

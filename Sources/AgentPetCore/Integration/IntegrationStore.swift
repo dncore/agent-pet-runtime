@@ -260,10 +260,14 @@ public final class AgentIntegrationService: @unchecked Sendable {
             try? store.save(outcome.record)
             let dropped = Set(record.entries.map(\.event))
                 .subtracting(outcome.record.entries.map(\.event))
-            notes.append(
-                "\(profile.displayName): removed an outdated hook line "
-                + "(\(dropped.sorted().joined(separator: ", "))) — this version no longer installs it."
-            )
+            if dropped.isEmpty {
+                notes.append("\(profile.displayName): updated outdated hook settings.")
+            } else {
+                notes.append(
+                    "\(profile.displayName): removed an outdated hook line "
+                    + "(\(dropped.sorted().joined(separator: ", "))) — this version no longer installs it."
+                )
+            }
         }
         return notes
     }

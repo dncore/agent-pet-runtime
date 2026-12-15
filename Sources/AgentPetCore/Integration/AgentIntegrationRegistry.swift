@@ -146,7 +146,8 @@ public enum AgentIntegrationRegistry {
                 agentID: "codex",
                 configURL: config,
                 events: codexHookEvents,
-                transaction: transaction
+                transaction: transaction,
+                timeoutOverrides: codexTimeoutOverrides
             ),
             capabilities: [.detect, .configure, .uninstall, .liveEvents, .testEvent],
             postConfigureHint: "Codex skips hooks until they are trusted: open Codex and "
@@ -162,6 +163,14 @@ public enum AgentIntegrationRegistry {
         "PreToolUse", "PostToolUse", "PermissionRequest",
         "PreCompact", "PostCompact", "SubagentStart", "SubagentStop",
         "Stop", "Interrupt",
+    ]
+
+    /// Codex caps `SessionEnd` and `Interrupt` at three seconds and clamps
+    /// anything larger with a `clamping ... to 3s` warning on every fire.
+    /// Keep those events at the cap instead of the shared five-second default.
+    public static let codexTimeoutOverrides = [
+        "SessionEnd": 3,
+        "Interrupt": 3,
     ]
 
     /// Pi is extended by one TypeScript file in `~/.pi/agent/extensions/`;
